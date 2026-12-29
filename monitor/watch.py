@@ -88,6 +88,27 @@ def http_get(url, timeout=12, tries=2, headers=None):
     return None
 
 
+def api_raw(path, token, etag=None, timeout=25):
+    """GET 带 If-None-Match；304 不消耗 GitHub 配额，返回 (status, body, etag)。"""
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": UA}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    if etag:
+        headers["If-None-Match"] = etag
+    req = urllib.request.Request(API_BASE + path, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(), r.headers.get("ETag")
+    except urllib.error.HTTPError as e:
+        if e.code == 304:
+            return 304, b"", etag or ""
+        log("api_raw http error", e.code, path)
+        return e.code, None, None
+    except Exception as e:  # noqa: BLE001
+        log("api_raw error", path, repr(e))
+        return 0, None, None
+
+
 def api(path, token, timeout=25):
     time.sleep(0.12)  # 轻微节流，避免 GitHub secondary rate limit
     headers = {"Accept": "application/vnd.github+json"}
@@ -115,6 +136,29 @@ def _post(url, data, headers=None, timeout=20):
             return r.status
     except Exception as e:  # noqa: BLE001
         log("notify failed:", url, repr(e))
+        return None
+
+
+def ntfy_publish_one(topic, title, body, click=None, priority=None, tags=None, base=None):
+    """ntfy 单条推送：用 Title/Click 头部，让手机通知一条一条分别显示。"""
+    import urllib.request as _u
+    b = (base or env("NTFY_URL", default="https://ntfy.sh") or "https://ntfy.sh").rstrip("/")
+    url = b + "/" + urllib.parse.quote(topic)
+    h = {"User-Agent": UA, "Content-Type": "text/plain; charset=utf-8"}
+    if title:
+        h["Title"] = title.encode("utf-8").decode("latin-1")   # ntfy 支持 UTF-8 title（raw bytes in header）
+    if click:
+        h["Click"] = click
+    if priority:
+        h["Priority"] = str(priority)
+    if tags:
+        h["Tags"] = tags
+    req = _u.Request(url, data=(body or "").encode("utf-8")[:3500], headers=h, method="POST")
+    try:
+        with _u.urlopen(req, timeout=20) as r:
+            return r.status
+    except Exception as e:  # noqa: BLE001
+        log("ntfy publish failed:", repr(e))
         return None
 
 
@@ -403,6 +447,156 @@ def run_api_mode(targets, state, seed, watch_commits, watch_pushes, limit, token
     return alerts, calls
 
 
+# ---------------- events mode (5-min fast poll + per-event push) ----------------
+
+def _ev_push_alert(e, repo):
+    p = e.get("payload") or {}
+    ref = (p.get("ref") or "").replace("refs/heads/", "")
+    head = p.get("head") or ""
+    commits = p.get("commits") or []
+    msg = ""
+    if commits:
+        msg = (commits[-1].get("message") or "").split("\n")[0][:120]
+    size = p.get("size") or len(commits) or 1
+    link = ("https://github.com/%s/commit/%s" % (repo, head)) if head else ("https://github.com/%s/commits" % repo)
+    text = "%s · %d commit(s)" % (ref or "branch", size)
+    if msg:
+        text += " — " + msg
+    return {"kind": "push", "repo": repo, "text": text, "link": link}
+
+
+def _ev_release_alert(e, repo):
+    p = e.get("payload") or {}
+    rel = p.get("release") or {}
+    tag = rel.get("tag_name") or rel.get("name") or ""
+    link = rel.get("html_url") or ("https://github.com/%s/releases" % repo)
+    return {"kind": "release", "repo": repo, "text": tag or "(release)", "link": link}
+
+
+def _ev_create_alert(e, repo):
+    p = e.get("payload") or {}
+    rt = (p.get("ref_type") or "").lower()
+    ref = p.get("ref") or ""
+    if rt == "tag":
+        return {"kind": "tag", "repo": repo, "text": ref,
+                "link": "https://github.com/%s/releases/tag/%s" % (repo, ref)}
+    if rt == "repository":
+        return {"kind": "new_repo", "repo": repo, "text": "新建仓库 %s" % repo,
+                "link": "https://github.com/%s" % repo}
+    return None
+
+
+EVENT_HANDLERS = {"PushEvent": _ev_push_alert, "ReleaseEvent": _ev_release_alert, "CreateEvent": _ev_create_alert}
+
+
+def run_events_mode(targets, state, seed, token, org_events=False, limit=None):
+    """GitHub Events API + ETag 条件请求。每条事件单独产出一条告警。"""
+    repos = targets.get("repos") or []
+    if limit:
+        repos = repos[:limit]
+    items = [("repos", r, "/repos/%s/events?per_page=100" % r) for r in repos]
+    if org_events:
+        items += [("orgs", o, "/orgs/%s/events?per_page=100" % o) for o in (targets.get("orgs") or [])]
+
+    alerts = []
+    calls = [0]
+
+    def fetch_one(item):
+        bucket, name, path = item
+        st = state.setdefault(bucket, {}).setdefault(name, {})
+        status, body, etag = api_raw(path, token, etag=st.get("events_etag"))
+        calls[0] += 1
+        if status == 304:
+            return []
+        if status != 200 or not body:
+            return []
+        try:
+            evs = json.loads(body)
+        except Exception:  # noqa: BLE001
+            return []
+        if not isinstance(evs, list):
+            return []
+        first_time = not st.get("events_etag") and not st.get("event_ids")
+        if etag:
+            st["events_etag"] = etag
+        seen = st.get("event_ids") or []
+        seen_set = set(seen)
+        new_ids = []
+        out = []
+        for e in evs:
+            eid = str(e.get("id") or "")
+            if not eid:
+                continue
+            etype = e.get("type") or ""
+            repo_full = name if bucket == "repos" else ((e.get("repo") or {}).get("name") or name)
+            h = EVENT_HANDLERS.get(etype)
+            if h:
+                try:
+                    a = h(e, repo_full)
+                except Exception:  # noqa: BLE001
+                    a = None
+                if a:
+                    if eid not in seen_set and not seed and not first_time:
+                        a["event_id"] = eid
+                        a["created_at"] = e.get("created_at") or ""
+                        out.append(a)
+            new_ids.append(eid)
+        if new_ids:
+            merged = list(new_ids)
+            s2 = set(merged)
+            for x in seen:
+                if x not in s2:
+                    merged.append(x)
+            st["event_ids"] = merged[:800]
+        return out
+
+    with cf.ThreadPoolExecutor(max_workers=6) as ex:
+        for res in ex.map(fetch_one, items):
+            alerts.extend(res)
+    # 同一事件可能在 repo events 和 org events 各出现一次（event id 相同）-> 去重
+    seen_eid = set()
+    deduped = []
+    for a in alerts:
+        eid = a.get("event_id")
+        if eid and eid in seen_eid:
+            continue
+        if eid:
+            seen_eid.add(eid)
+        deduped.append(a)
+    return deduped, calls[0]
+
+
+def push_alerts_individually(alerts):
+    """每条告警单独发一条 ntfy 推送（手机通知一条一条分开显示）。"""
+    topic = env("NTFY_TOPIC")
+    if not topic:
+        return 0
+    n = 0
+    for a in alerts:
+        k = a["kind"]
+        repo = a["repo"]
+        if k == "release":
+            title = "🚀 %s 新版本 %s" % (repo, a["text"])
+            prio, tags = 4, "rocket"
+        elif k == "push":
+            title = "📦 %s 新代码 %s" % (repo, a["text"])
+            prio, tags = 3, "package"
+        elif k == "tag":
+            title = "🏷 %s 新 tag %s" % (repo, a["text"])
+            prio, tags = 3, "label"
+        elif k == "new_repo":
+            title = "🆕 %s %s" % (repo, a["text"])
+            prio, tags = 3, "new"
+        else:
+            title = "%s %s" % (repo, a.get("text") or "")
+            prio, tags = 3, ""
+        body = "%s\n%s" % (a.get("text") or "", a.get("link") or "")
+        st = ntfy_publish_one(topic, title[:200], body, click=a.get("link"), priority=prio, tags=tags)
+        if st == 200:
+            n += 1
+    return n
+
+
 # ---------------- formatting ----------------
 
 def dedupe_alerts(alerts):
@@ -471,12 +665,36 @@ def main():
     lim = env("WATCH_LIMIT")
     limit = int(lim) if lim else None
 
-    if mode_env in ("api", "atom"):
+    if mode_env in ("api", "atom", "events"):
         mode = mode_env
     else:
-        mode = "api" if token else "atom"
+        mode = "events" if token else "atom"
     log("mode=%s seed=%s repos=%d orgs=%d commits=%s pushes=%s" % (
         mode, seed, len(targets.get("repos") or []), len(targets.get("orgs") or []), watch_commits, watch_pushes))
+
+    if mode == "events":
+        org_events = (env("WATCH_ORG_EVENTS", default="0") or "0").lower() in ("1", "true", "yes")
+        alerts, calls = run_events_mode(targets, state, seed, token, org_events, limit)
+        save_state(state)
+        if seed or dry:
+            for a in alerts:
+                print(a.get("kind"), a.get("repo"), a.get("text"), a.get("link"))
+            log("events_mode api_calls=%d alerts=%d (dry/seed -> 不推送)" % (calls, len(alerts)))
+            return
+        if not alerts:
+            log("events_mode api_calls=%d alerts=0" % calls)
+            return
+        # 逐条推送（一条更新 = 一条通知）
+        pushed = push_alerts_individually(alerts)
+        log("events_mode api_calls=%d alerts=%d pushed=%d" % (calls, len(alerts), pushed))
+        # 若没配 NTFY_TOPIC，退回聚合通知
+        if pushed == 0:
+            lines = format_alerts(alerts)
+            text = "\n".join(lines[:60])
+            now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            print(text)
+            notify("🔔 Bugcrowd GitHub 资产更新 %s" % now, text)
+        return
 
     if mode == "api":
         org_pushes = (env("WATCH_ORG_PUSHES", default="0") or "0").lower() in ("1", "true", "yes")
