@@ -2,18 +2,12 @@ name: bugcrowd-github-watch
 
 on:
   schedule:
-    # 每小时一次（UTC）
-    # 官方限制（docs.github.com）：
-    #  - schedule 最短间隔 5 分钟
-    #  - GITHUB_TOKEN 的 REST API 限额 1,000 次/小时/仓库；本 workflow 每次约 315 次调用（61 repo×4 + 18 org 全量分页）
-    #    -> 30 分钟一次=630/h 可以；15 分钟一次=1260/h 会超限，别设
-    #    -> 或设 WATCH_COMMITS=0 降到约 250 次/次
-    #  - 私有仓库：Actions 每月免费额度 = $12 的 compute（Linux 标准 runner $0.006/分钟 = 2000 分钟）
-    #    每次跑约 1~2 分钟 -> 每小时一次 ≈ 750~1500 分钟/月（安全），30 分钟一次会贴近上限
-    #  - 公开仓库：Actions 分钟免费不限；但"60 天无仓库活动"会自动停用 schedule
-    #    （workflow 里 Heartbeat step 每 20 天 commit 一次保持活跃）
-    - cron: "0 * * * *"
-  workflow_dispatch: {}   # 手动按钮 / 方案 D 外部 cron 触发
+    # 每 5 分钟（GitHub 官方: schedule 最短 5 分钟）。
+    # 用 Events API + ETag 条件请求：绝大多数轮询是 304，不消耗 GITHUB_TOKEN 配额；
+    # 每次 61 repo (+18 org) 请求 -> 79 次/5 分钟 = 948 次/小时（< 1000 限额；304 不计）。
+    # 仓库已设为 public -> GitHub-hosted runner 分钟数无限量（私有仓库只有 2000 分钟/月，撑不住 5 分钟频率）。
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}
 
 permissions:
   contents: write         # 用于把 state.json 提交回仓库
@@ -29,10 +23,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Seed baseline (only if no state.json in repo)
         if: ${{ hashFiles('monitor/state.json') == '' }}
         env:
@@ -42,6 +32,8 @@ jobs:
       - name: Check for updates
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}   # 自动提供，1000 次/小时
+          WATCH_MODE: "events"
+          WATCH_ORG_EVENTS: "1"
           # WATCH_ORG_PUSHES: "1"   # 默认 0：只报组织新增仓库，不报组织内泛化 push（usnistgov/zendesk 每天上百 push 会刷屏）
           # ↓↓↓ 在 Settings → Secrets and variables → Actions 里添加任意一个即可 ↓↓↓
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
