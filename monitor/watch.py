@@ -572,21 +572,47 @@ def push_alerts_individually(alerts):
     if not topic:
         return 0
     n = 0
+    # 同一轮里同一个仓库超过 MAX_PER_REPO 条告警 -> 合并成一条，避免刷屏
+    MAX_PER_REPO = int(env("WATCH_MAX_PER_REPO", default="5") or "5")
+    from collections import defaultdict
+    per_repo = defaultdict(list)
     for a in alerts:
+        per_repo[a["repo"]].append(a)
+    emit = []
+    for repo, items in per_repo.items():
+        # release 优先，push 次之
+        items.sort(key=lambda a: {"release": 0, "tag": 1, "new_repo": 2, "push": 3}.get(a["kind"], 9))
+        if len(items) > MAX_PER_REPO:
+            emit.append({"kind": "batch", "repo": repo, "items": items})
+        else:
+            emit.extend(items)
+    for a in emit:
         k = a["kind"]
         repo = a["repo"]
+        if k == "batch":
+            items = a["items"]
+            kinds = {}
+            for it in items:
+                kinds[it["kind"]] = kinds.get(it["kind"], 0) + 1
+            summary = ", ".join("%s×%d" % (k2, v) for k2, v in kinds.items())
+            title = "📦 %s 本轮有 %d 条更新（%s）" % (repo, len(items), summary)
+            body = "\n".join("%s %s\n  %s" % ({"release": "🚀", "push": "📦", "tag": "🏷", "new_repo": "🆕"}.get(it["kind"], "•"), it.get("text"), it.get("link")) for it in items[:15])
+            st = ntfy_publish_one(topic, title[:200], body, click="https://github.com/%s" % repo, priority=3)
+            if st == 200:
+                n += 1
+            continue
         if k == "release":
             title = "🚀 %s 新版本 %s" % (repo, a["text"])
             prio, tags = 4, "rocket"
         elif k == "push":
-            title = "📦 %s 新代码 %s" % (repo, a["text"])
-            prio, tags = 3, "package"
+            title = "%s 新代码 %s" % (repo, a["text"])
+            prio, tags = 3, ""
         elif k == "tag":
             title = "🏷 %s 新 tag %s" % (repo, a["text"])
-            prio, tags = 3, "label"
+            prio, tags = 3, ""
         elif k == "new_repo":
-            title = "🆕 %s %s" % (repo, a["text"])
-            prio, tags = 3, "new"
+            title = "%s %s" % (repo, a["text"])
+            prio, tags = 3, ""
         else:
             title = "%s %s" % (repo, a.get("text") or "")
             prio, tags = 3, ""
